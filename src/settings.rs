@@ -59,20 +59,6 @@ pub enum TrayIcon {
     Black,
 }
 
-/// When Spotify Soloist, downloaded from Spotify (`crate::soloist`), plays the
-/// audio instead of librespot's player. librespot's session, Connect device
-/// and queue stay in use either way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SoloistUse {
-    Always,
-    /// Also any value this build does not know, so one setting cannot make
-    /// the whole file unreadable.
-    #[default]
-    #[serde(other)]
-    Off,
-}
-
 /// Whether a Home shelf is drawn. Hidden shelves still refresh normally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -275,6 +261,8 @@ impl SlowAppBanner {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Run the optional, separately downloaded Spotify Soloist player.
+    pub soloist_enabled: bool,
     /// The Spotify Connect name other devices see.
     pub device_name: String,
     /// 96, 160, or 320 kbps.
@@ -377,7 +365,16 @@ pub struct Settings {
     pub mac_show_in_dock: bool,
     /// Ask GitHub once a day whether a newer release exists.
     pub check_for_updates: bool,
-    pub download_updates_automatically: bool,
+    /// A newer release on the same major version downloads in the
+    /// background and installs at the next start (fastframe-update's
+    /// `policy`). Replaces `download_updates_automatically`, which only
+    /// downloaded and was off by default; that key is no longer read, so
+    /// every copy starts with this on.
+    pub update_automatically: bool,
+    /// The newest version that ran on this computer, so a person who went
+    /// back to an older one is not updated past it on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newest_run: Option<String>,
     /// Context URIs and the local Liked Songs key, in pin order.
     pub pinned_contexts: Vec<String>,
     /// Older settings keep Liked Songs first until it is moved or unpinned.
@@ -448,6 +445,11 @@ pub struct Settings {
     pub milkdrop_scale: u32,
     /// The MilkDrop window fills the screen.
     pub milkdrop_fullscreen: bool,
+    /// The MilkDrop panel's height in the mini player, in skin pixels.
+    pub milkdrop_panel_height: u32,
+    /// MilkDrop rather than the cover's art behind full screen lyrics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lyrics_milkdrop: bool,
     /// The MilkDrop window's size in logical points, when not full-screen.
     pub milkdrop_size: [f32; 2],
     /// Which proxy to use. Older files without this field stay on `system`.
@@ -475,13 +477,6 @@ pub struct Settings {
     /// succeeds. This flag is only in memory and is never persisted.
     #[serde(skip)]
     pub proxy_password_legacy: bool,
-    /// When Spotify Soloist plays the audio.
-    #[serde(default, skip_serializing_if = "soloist_is_off")]
-    pub soloist: SoloistUse,
-}
-
-fn soloist_is_off(soloist: &SoloistUse) -> bool {
-    *soloist == SoloistUse::Off
 }
 
 impl std::fmt::Debug for Settings {
@@ -503,6 +498,7 @@ impl Default for Settings {
     /// settings files, including an inactive playlist ownership filter.
     fn default() -> Self {
         Self {
+            soloist_enabled: false,
             device_name: "Spotifast".to_string(),
             bitrate: 320,
             normalisation: false,
@@ -543,11 +539,11 @@ impl Default for Settings {
             playback_authorized: false,
             keep_playing_in_background: true,
             tray_icon: TrayIcon::Colour,
-            soloist: SoloistUse::Off,
             mac_notch_widget: false,
             mac_show_in_dock: true,
             check_for_updates: true,
-            download_updates_automatically: false,
+            update_automatically: true,
+            newest_run: None,
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
             sidebar_order: Vec::new(),
@@ -557,7 +553,9 @@ impl Default for Settings {
             winamp_window: false,
             winamp_show_taskbar: true,
             custom_titlebar: false,
-            skin: None,
+            // New installs open the mini player in our own wide skin; a file
+            // that says null keeps the classic one it chose.
+            skin: Some(crate::skin::WIDE.into()),
             random_skin: false,
             skin_scale: None,
             winamp_on_top: false,
@@ -580,6 +578,8 @@ impl Default for Settings {
             milkdrop_screen_hz: 0,
             milkdrop_scale: 1,
             milkdrop_fullscreen: false,
+            milkdrop_panel_height: 232,
+            lyrics_milkdrop: false,
             milkdrop_size: crate::milkdrop::DEFAULT_SIZE,
             proxy_mode: ProxyMode::System,
             proxy: String::new(),
@@ -1366,11 +1366,16 @@ mod tests {
     }
 
     #[test]
-    fn older_settings_keep_the_winamp_window_closed_and_the_built_in_skin() {
+    fn older_settings_keep_the_winamp_window_closed_and_get_our_wide_skin() {
         let settings: Settings = serde_json::from_str(r#"{"zoom": 1.2}"#).unwrap();
         assert!(!settings.winamp_window);
         assert!(settings.winamp_show_taskbar);
-        assert_eq!(settings.skin, None);
+        assert_eq!(settings.skin.as_deref(), Some(crate::skin::WIDE));
+        let chose_classic: Settings = serde_json::from_str(r#"{"skin": null}"#).unwrap();
+        assert_eq!(
+            chose_classic.skin, None,
+            "a saved choice of the classic skin stays"
+        );
         assert_eq!(settings.skin_scale, None);
         assert!(!settings.winamp_on_top);
         assert_eq!(settings.vis, super::VisMode::Bars);
@@ -1671,16 +1676,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_soloist_value_reads_as_off_and_keeps_the_rest() {
-        let settings: Settings =
-            serde_json::from_str(r#"{"device_name": "Den", "soloist": "fallback"}"#).unwrap();
-        assert_eq!(settings.soloist, crate::settings::SoloistUse::Off);
-        assert_eq!(settings.device_name, "Den");
-        let settings: Settings = serde_json::from_str(r#"{"soloist": "always"}"#).unwrap();
-        assert_eq!(settings.soloist, crate::settings::SoloistUse::Always);
-    }
-
-    #[test]
     fn a_legacy_socks_url_becomes_socks_mode() {
         let dir = std::env::temp_dir().join(format!("spotifast-proxy-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1867,6 +1862,14 @@ pub struct CachedRootlist {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionState {
+    /// One-time player setup, including for installations upgraded from before Soloist.
+    pub soloist_onboarding: SoloistOnboarding,
+    /// Separate Mac output fader. Absent in older sessions means unity gain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soloist_output_volume: Option<u8>,
+    /// The level Soloist's player was left at; it forgets it between launches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soloist_volume: Option<u8>,
     /// Recent explicit output choices, scoped to the verified Spotify account.
     pub device_history: crate::device_history::DeviceHistory,
     pub last_page: Option<String>,
@@ -1921,6 +1924,27 @@ pub struct SessionState {
     pub lyrics_fullscreen_from: Option<WindowMode>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoloistOnboarding {
+    #[default]
+    Welcome,
+    Setup,
+    Complete,
+}
+
+impl SoloistOnboarding {
+    /// Existing Soloist listeners have already chosen. An interrupted setup
+    /// resumes even if its download enabled the player before the app closed.
+    pub fn restore(self, enabled: bool) -> Self {
+        if enabled && self == Self::Welcome {
+            Self::Complete
+        } else {
+            self
+        }
+    }
+}
+
 /// Whether a window was full screen, and whether it was maximized.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1956,8 +1980,50 @@ impl SessionState {
 
 #[cfg(test)]
 mod session_tests {
-    use super::{CachedRootlist, SessionState};
+    use super::{CachedRootlist, SessionState, SoloistOnboarding};
     use crate::player::RootlistEntry;
+
+    #[test]
+    fn soloist_output_volume_restores_without_changing_old_sessions() {
+        let old: SessionState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.soloist_output_volume, None);
+        for volume in [0, 25, 100] {
+            let session = SessionState {
+                soloist_output_volume: Some(volume),
+                ..old.clone()
+            };
+            let saved: SessionState = serde_json::from_str(&session.encode().unwrap()).unwrap();
+            assert_eq!(saved.soloist_output_volume, Some(volume));
+            let session = SessionState {
+                soloist_volume: Some(volume),
+                ..old.clone()
+            };
+            let saved: SessionState = serde_json::from_str(&session.encode().unwrap()).unwrap();
+            assert_eq!(saved.soloist_volume, Some(volume));
+        }
+    }
+
+    #[test]
+    fn player_setup_migrates_old_sessions_and_resumes_an_interrupted_setup() {
+        let old: SessionState = serde_json::from_str(r#"{"last_page":"home"}"#).unwrap();
+        assert_eq!(
+            old.soloist_onboarding.restore(false),
+            SoloistOnboarding::Welcome
+        );
+        assert_eq!(
+            old.soloist_onboarding.restore(true),
+            SoloistOnboarding::Complete
+        );
+        for state in [SoloistOnboarding::Setup, SoloistOnboarding::Complete] {
+            let session = SessionState {
+                soloist_onboarding: state,
+                ..old.clone()
+            };
+            let saved: SessionState = serde_json::from_str(&session.encode().unwrap()).unwrap();
+            assert_eq!(saved.soloist_onboarding.restore(true), state);
+            assert_eq!(saved.soloist_onboarding.restore(false), state);
+        }
+    }
 
     /// A session saved before the maximized state was remembered keeps its
     /// window size and positions, and reads as an ordinary window.

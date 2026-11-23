@@ -17,16 +17,17 @@ use librespot_connect::{
     Spirc,
 };
 use librespot_core::{
-    SpotifyUri,
+    FileId, SpotifyUri,
     authentication::Credentials,
     cache::Cache,
     config::{DeviceType, SessionConfig},
+    dealer::{manager::BoxedStreamResult, protocol::Message},
     error::ErrorKind,
     session::Session,
     spotify_id::SpotifyId,
 };
 use librespot_metadata::{
-    Album as MetadataAlbum, Metadata,
+    Album as MetadataAlbum, Metadata, Track as MetadataTrack,
     album::AlbumType,
     audio::{AudioItem, UniqueFields},
 };
@@ -36,6 +37,7 @@ use librespot_playback::{
     mixer::{self, Mixer, MixerConfig, NoOpVolume, VolumeGetter},
     player::{Player, PlayerEvent},
 };
+use librespot_protocol::connect::{Cluster, ClusterUpdate};
 use sha1::{Digest, Sha1};
 
 use crate::api::models::ArtistRef;
@@ -64,9 +66,6 @@ pub struct EngineConfig {
     pub proxy: crate::settings::ProxyConfig,
     /// The folder a playlist's `spotify:local:` songs play from.
     pub local_files: Option<PathBuf>,
-    /// Play through Spotify Soloist instead of librespot's player. The
-    /// librespot session still connects, for the reads it serves.
-    pub soloist: Option<crate::soloist::SoloistConfig>,
 }
 
 impl EngineConfig {
@@ -295,6 +294,13 @@ pub enum PlayerCommand {
     ClearQueue,
     /// Queue a track, episode or local file after the ones already queued.
     AddToQueue(String),
+    /// Take one upcoming row out of the engine's own queue without playing
+    /// it. `index` counts the rows shown under Playing next and Next up;
+    /// the engine ignores the command when the row there is another song.
+    RemoveNextTrack {
+        index: usize,
+        uri: String,
+    },
     Seek(u32),
     /// The volume to keep: applied at once and told to Spotify Connect.
     Volume(u16),
@@ -313,16 +319,105 @@ pub enum PlayerCommand {
 pub enum EngineEvent {
     State(LocalState),
     SessionEnded,
-    /// Soloist, started without a session, was paired from Spotify's app.
-    SoloistSignedIn,
-    /// Something the listener asked for failed after its command was taken.
-    Error(String),
     /// The output opened on the device an older build saved by `name`;
     /// the setting holds its `id` from now on.
     AudioDevice {
         name: String,
         id: String,
     },
+    /// Spotify pushed a change to playback on another device: a switch,
+    /// play or pause, another song or collection, shuffle or repeat.
+    RemoteChanged,
+    /// Spotify pushed a new volume for the device playing elsewhere, and
+    /// nothing else changed. It carries the value, so no poll is needed.
+    RemoteVolume {
+        device_id: String,
+        volume: u16,
+    },
+}
+
+/// The parts of a Connect cluster push that the interface shows for
+/// another device. Spotify pushes the whole cluster on every change
+/// anywhere, including position heartbeats and this device's own updates,
+/// so only a difference here is worth asking the Web API about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClusterView {
+    active_device: String,
+    context: String,
+    track: String,
+    playing: bool,
+    shuffle: bool,
+    repeat_context: bool,
+    repeat_track: bool,
+    volume: Option<u32>,
+}
+
+impl ClusterView {
+    fn of(cluster: &Cluster) -> Self {
+        let state = &cluster.player_state;
+        Self {
+            active_device: cluster.active_device_id.clone(),
+            context: state.context_uri.clone(),
+            track: state.track.uri.clone(),
+            playing: state.is_playing && !state.is_paused,
+            shuffle: state.options.shuffling_context,
+            repeat_context: state.options.repeating_context,
+            repeat_track: state.options.repeating_track,
+            volume: cluster
+                .device
+                .get(&cluster.active_device_id)
+                .map(|device| device.volume),
+        }
+    }
+
+    /// Whether going from `self` to `next` changed what the interface shows
+    /// for another device. While this device plays before and after, the
+    /// engine's own events already carry every change.
+    fn changed_elsewhere(&self, next: &Self, own_device: &str) -> bool {
+        let ours = self.active_device == own_device && next.active_device == own_device;
+        self != next && !ours
+    }
+
+    /// The new volume, when it is all that changed on the same device.
+    fn volume_only(&self, next: &Self) -> Option<u16> {
+        let volume = next.volume?;
+        let same_otherwise = Self {
+            volume: next.volume,
+            ..self.clone()
+        } == *next;
+        same_otherwise.then(|| volume.min(u32::from(u16::MAX)) as u16)
+    }
+}
+
+/// Forwards cluster pushes that change another device's playback, so the
+/// interface shows them at once instead of on its next poll: a new volume
+/// as it is, anything else as a reason to poll. Spotify pushes no cluster
+/// back for this device's own announcement, so the first push often is the
+/// next change on another device, and it counts as one: at most one extra
+/// poll per connect.
+async fn watch_cluster(
+    mut updates: BoxedStreamResult<ClusterUpdate>,
+    own_device: String,
+    notify: Notify,
+) {
+    use futures_util::StreamExt as _;
+    let mut shown = ClusterView::default();
+    while let Some(update) = updates.next().await {
+        let Some(cluster) = update.ok().and_then(|update| update.cluster.into_option()) else {
+            continue;
+        };
+        let view = ClusterView::of(&cluster);
+        if shown.changed_elsewhere(&view, &own_device) {
+            notify(match shown.volume_only(&view) {
+                Some(volume) => EngineEvent::RemoteVolume {
+                    device_id: view.active_device.clone(),
+                    volume,
+                },
+                None => EngineEvent::RemoteChanged,
+            });
+        }
+        shown = view;
+    }
 }
 
 pub type Notify = Arc<dyn Fn(EngineEvent) + Send + Sync>;
@@ -389,18 +484,8 @@ impl KeptPlayer {
 pub struct Engine {
     player: Arc<Player>,
     spirc: Arc<Spirc>,
-    mixer: Arc<dyn Mixer>,
-    audio: Arc<AudioControl>,
-    /// Plays the audio instead of librespot's player, which stays a
-    /// Connect device of its own (`crate::soloist`). Soloist outlives this
-    /// engine: the backend's slot holds it across librespot's reconnects.
-    soloist: Option<Arc<crate::soloist::Soloist>>,
-    /// Edits Soloist's queue over Connect, which its own API cannot.
-    soloist_queue: Option<crate::soloist::queue::Writer>,
-    /// librespot's player's own state. The interface reads `state`, which is
-    /// this one unless Soloist plays.
-    librespot_state: Arc<Mutex<LocalState>>,
     session: Session,
+    mixer: Arc<dyn Mixer>,
     device_id: String,
     state: Arc<Mutex<LocalState>>,
     /// What was playing when the session ended on its own.
@@ -408,17 +493,10 @@ pub struct Engine {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     /// The session is being ended while its player plays on.
     closing: Arc<std::sync::atomic::AtomicBool>,
+    audio: Arc<AudioControl>,
     /// The player came from a dropped session and still plays what that
     /// session left it, until something is loaded through this one.
     carrying: std::sync::atomic::AtomicBool,
-    /// Dropped with the engine, so its watchers know it is gone; only
-    /// their weak references read it.
-    _alive: Arc<()>,
-}
-
-/// Soloist's Connect name: librespot keeps the device name itself.
-pub fn soloist_device_name(device_name: &str) -> String {
-    format!("{device_name} (soloist)")
 }
 
 impl Engine {
@@ -428,9 +506,6 @@ impl Engine {
     /// Connects to Spotify and announces this device on Spotify Connect.
     /// A player `kept` from an engine whose session dropped plays on, and
     /// this engine takes it over, instead of starting a player of its own.
-    /// With Soloist configured, librespot still connects as its own device
-    /// but reports nothing to the interface; the Soloist in `slot` plays,
-    /// adopted from the previous engine when it is still running.
     pub async fn connect(
         config: &EngineConfig,
         proxy: Option<reqwest::Url>,
@@ -438,32 +513,7 @@ impl Engine {
         cache: Cache,
         notify: Notify,
         kept: Option<KeptPlayer>,
-        slot: crate::soloist::Slot,
     ) -> Result<Self> {
-        let soloist_config = config.soloist.clone();
-        if soloist_config.is_none() {
-            crate::soloist::stop_slot(&slot);
-        }
-        // librespot's own playback state stays out of sight while Soloist
-        // plays; its session ending still reaches the backend.
-        let librespot_notify: Notify = if soloist_config.is_some() {
-            let notify = Arc::clone(&notify);
-            Arc::new(move |event| {
-                if !matches!(event, EngineEvent::State(_)) {
-                    notify(event);
-                }
-            })
-        } else {
-            Arc::clone(&notify)
-        };
-        let kept = match kept {
-            // librespot plays nothing beside Soloist, so nothing carries.
-            Some(kept) if soloist_config.is_some() => {
-                kept.stop();
-                None
-            }
-            kept => kept,
-        };
         let session_config = SessionConfig {
             device_id: config.device_id(),
             autoplay: Some(config.autoplay),
@@ -472,9 +522,9 @@ impl Engine {
         };
         let session = Session::new(session_config, Some(cache));
         let carrying = kept.is_some();
-        let (player, mixer, librespot_state, audio) = match kept {
+        let (player, mixer, state, audio) = match kept {
             Some(kept) => (kept.player, kept.mixer, kept.state, kept.audio),
-            None => Self::start_player(config, &session, &librespot_notify)?,
+            None => Self::start_player(config, &session, &notify)?,
         };
 
         let connect_config = ConnectConfig {
@@ -488,7 +538,7 @@ impl Engine {
         let (spirc, spirc_task) = Spirc::new(
             connect_config,
             session.clone(),
-            credentials.clone(),
+            credentials,
             Arc::clone(&player),
             Arc::clone(&mixer),
         )
@@ -501,11 +551,28 @@ impl Engine {
             player.set_session(session.clone());
         }
 
+        // Subscribed before the Spirc task starts the dealer, while its
+        // builder still takes subscriptions. Without it the interface still
+        // polls; it only learns of other devices' changes later.
+        match session
+            .dealer()
+            .listen_for("hm://connect-state/v1/cluster", Message::from_raw)
         {
-            let mut current = librespot_state.lock().unwrap_or_else(|p| p.into_inner());
+            Ok(updates) => {
+                tokio::spawn(watch_cluster(
+                    updates,
+                    config.device_id(),
+                    Arc::clone(&notify),
+                ));
+            }
+            Err(error) => log::warn!("cluster updates unavailable: {error}"),
+        }
+
+        {
+            let mut current = state.lock().unwrap_or_else(|p| p.into_inner());
             current.connected = true;
             current.username = session.username();
-            librespot_notify(EngineEvent::State(current.clone()));
+            notify(EngineEvent::State(current.clone()));
         }
 
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -513,8 +580,8 @@ impl Engine {
         let interrupted: Arc<Mutex<Option<Interrupted>>> = Arc::default();
         let ended_flag = Arc::clone(&shutting_down);
         let ended_closing = Arc::clone(&closing);
-        let ended_notify = Arc::clone(&librespot_notify);
-        let ended_state = Arc::clone(&librespot_state);
+        let ended_notify = Arc::clone(&notify);
+        let ended_state = Arc::clone(&state);
         let ended_interrupted = Arc::clone(&interrupted);
         tokio::spawn(async move {
             spirc_task.await;
@@ -533,120 +600,20 @@ impl Engine {
             }
         });
 
-        let alive = Arc::new(());
-        let soloist = match &soloist_config {
-            None => None,
-            Some(soloist_config) => {
-                match Self::adopt_soloist(config, soloist_config, &session, &notify, &slot).await {
-                    Ok(soloist) => Some(soloist),
-                    Err(error) => {
-                        shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = spirc.shutdown();
-                        player.stop();
-                        return Err(error);
-                    }
-                }
-            }
-        };
-        if let Some(soloist) = &soloist {
-            // Soloist ending on its own, unlike librespot reconnecting, is
-            // this engine's to report: the next one starts a new Soloist.
-            let soloist = Arc::clone(soloist);
-            let engine = Arc::downgrade(&alive);
-            let shutting_down = Arc::clone(&shutting_down);
-            let notify = Arc::clone(&notify);
-            tokio::spawn(async move {
-                soloist.ended().await;
-                if engine.upgrade().is_some()
-                    && !shutting_down.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    log::warn!("Soloist stopped; starting it again");
-                    notify(EngineEvent::SessionEnded);
-                }
-            });
-        }
-
-        let (device_id, state) = match &soloist {
-            Some(soloist) => (soloist.device_id().to_string(), soloist.state()),
-            None => (config.device_id(), Arc::clone(&librespot_state)),
-        };
-        // librespot's idle device is told Soloist's queue, revision included.
-        let soloist_queue = soloist.as_ref().map(|soloist| {
-            soloist.follow_active_device(spirc.watch_cluster_state());
-            crate::soloist::queue::Writer::spawn(
-                session.clone(),
-                soloist.device_id().to_string(),
-                spirc.watch_player_state(),
-                spirc.watch_cluster_state(),
-                Arc::clone(&notify),
-            )
-        });
+        let device_id = config.device_id();
         Ok(Self {
             player,
             spirc: Arc::new(spirc),
-            mixer,
-            audio,
-            soloist,
-            soloist_queue,
-            librespot_state,
             session,
+            mixer,
             device_id,
             state,
             interrupted,
             shutting_down,
             closing,
+            audio,
             carrying: std::sync::atomic::AtomicBool::new(carrying),
-            _alive: alive,
         })
-    }
-
-    /// The slot's Soloist when it still runs with this configuration, now
-    /// reporting to `notify`; otherwise a new one, put in the slot.
-    async fn adopt_soloist(
-        config: &EngineConfig,
-        soloist_config: &crate::soloist::SoloistConfig,
-        session: &Session,
-        notify: &Notify,
-        slot: &crate::soloist::Slot,
-    ) -> Result<Arc<crate::soloist::Soloist>> {
-        let name = soloist_device_name(&config.device_name);
-        let mut running = slot.lock().await;
-        if let Some(current) = running.as_ref()
-            && current.config == *soloist_config
-            && current.device_name == name
-            && !current.soloist.has_ended()
-        {
-            current.soloist.set_notify(Arc::clone(notify));
-            current.soloist.publish();
-            return Ok(Arc::clone(&current.soloist));
-        }
-        if let Some(previous) = running.take() {
-            previous.soloist.shutdown();
-        }
-        let state = Arc::new(Mutex::new(LocalState {
-            volume: config.initial_volume,
-            connected: true,
-            username: session.username(),
-            ..LocalState::default()
-        }));
-        let soloist = Arc::new(
-            crate::soloist::Soloist::start(
-                soloist_config,
-                &name,
-                config.initial_volume,
-                state,
-                Arc::clone(notify),
-            )
-            .await?,
-        );
-        soloist.publish();
-        *running = Some(crate::soloist::Running {
-            config: soloist_config.clone(),
-            device_name: name,
-            soloist: Arc::clone(&soloist),
-        });
-        log::info!("playing through Spotify Soloist");
-        Ok(soloist)
     }
 
     /// A new player, with the mixer, output and state it plays through.
@@ -717,17 +684,13 @@ impl Engine {
     /// The player and what it plays through, for the engine that replaces
     /// this one after its session dropped. Nothing stops it: the song plays
     /// on until the next engine takes it over or [`KeptPlayer::stop`].
-    /// `None` beside Soloist, which plays on by itself.
-    pub fn keep_player(&self) -> Option<KeptPlayer> {
-        if self.soloist.is_some() {
-            return None;
-        }
-        Some(KeptPlayer {
+    pub fn keep_player(&self) -> KeptPlayer {
+        KeptPlayer {
             player: Arc::clone(&self.player),
             mixer: Arc::clone(&self.mixer),
-            state: Arc::clone(&self.librespot_state),
+            state: Arc::clone(&self.state),
             audio: Arc::clone(&self.audio),
-        })
+        }
     }
 
     /// Whether the player still plays only what a dropped session left it:
@@ -743,13 +706,6 @@ impl Engine {
 
     /// Playback state to resume after replacing this engine.
     pub fn interrupted(&self) -> Option<Interrupted> {
-        if self.soloist.is_some() {
-            return self
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .interrupted();
-        }
         let ended = self
             .interrupted
             .lock()
@@ -779,15 +735,10 @@ impl Engine {
     /// engine is heard at it from now on. Connect is told on release, not
     /// while the slider is still moving.
     fn note_volume(&self, volume: u16, preview: bool) -> Result<()> {
+        self.mixer.set_volume(volume);
         self.state.lock().unwrap_or_else(|p| p.into_inner()).volume = volume;
-        match &self.soloist {
-            Some(soloist) => soloist.set_volume(volume, preview)?,
-            None => {
-                self.mixer.set_volume(volume);
-                if !preview {
-                    self.spirc.set_volume(volume)?;
-                }
-            }
+        if !preview {
+            self.spirc.set_volume(volume)?;
         }
         Ok(())
     }
@@ -811,10 +762,41 @@ impl Engine {
         else {
             return Ok(None);
         };
-        match self.session.spclient().get_lyrics(&id).await {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
-            Err(error) if error.kind == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(anyhow!("spotify lyrics: {error}")),
+        let cover = self.album_cover(&id).await;
+        let endpoint = lyrics_endpoint(&id, cover.as_ref());
+        let answer = self
+            .session
+            .spclient()
+            .request_as_json(&reqwest::Method::GET, &endpoint, None, None)
+            .await;
+        match answer {
+            Ok(bytes) => {
+                let (json, outcome) = read_lyrics(&bytes);
+                log::info!("spotify lyrics {track_uri}: {outcome}");
+                Ok(json)
+            }
+            // A redirect lands here too: librespot files it under not found,
+            // and only the status in the error tells them apart.
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                log::info!("spotify lyrics {track_uri}: not found ({error})");
+                Ok(None)
+            }
+            Err(error) => {
+                log::info!("spotify lyrics {track_uri}: failed ({error})");
+                Err(anyhow!("spotify lyrics: {error}"))
+            }
+        }
+    }
+
+    /// The track's album cover, which the lyrics request names.
+    async fn album_cover(&self, id: &SpotifyId) -> Option<FileId> {
+        let uri = SpotifyUri::Track { id: *id };
+        match MetadataTrack::get(&self.session, &uri).await {
+            Ok(track) => track.album.covers.first().map(|cover| cover.id),
+            Err(error) => {
+                log::debug!("no cover to ask for lyrics with: {error}");
+                None
+            }
         }
     }
 
@@ -838,8 +820,17 @@ impl Engine {
         &self.session
     }
 
-    /// Ends librespot. A Soloist beside it plays on: the backend stops it
-    /// when playback is no longer Soloist's (`crate::soloist::stop_slot`).
+    /// The device Spotify's Connect cluster names as playing. Known from
+    /// the moment the session connects, and by its Connect id even for a
+    /// Sonos, which the Web API reports without one.
+    pub fn active_device(&self) -> Option<String> {
+        self.spirc
+            .watch_cluster_state()
+            .borrow()
+            .active_device_id
+            .clone()
+    }
+
     pub fn shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -856,13 +847,7 @@ impl Engine {
     }
 
     pub fn resume_point(&self) -> Option<PlaybackResume> {
-        if let Some(soloist) = &self.soloist {
-            // A running Soloist never stopped: nothing to pick up. One that
-            // ended takes up its song again in the next.
-            if !soloist.has_ended() {
-                return None;
-            }
-        } else if let Some(snapshot) = self.spirc.disconnected_playback() {
+        if let Some(snapshot) = self.spirc.disconnected_playback() {
             return Some(PlaybackResume::Session(snapshot));
         }
         self.interrupted().map(|interrupted| {
@@ -879,14 +864,9 @@ impl Engine {
         // A carried song is picked up where it has got to, playing or
         // paused as it is now, not where the session dropped: the player
         // already has it, so the restore only lines its decoder up.
-        let now = self
-            .carrying()
-            .then(|| self.keep_player().and_then(|kept| kept.now()))
-            .flatten();
+        let now = self.carrying().then(|| self.keep_player().now()).flatten();
         self.stop_carrying();
         match resume_from(resume, now.as_ref()) {
-            // A librespot snapshot means nothing to Soloist.
-            PlaybackResume::Session(_) if self.soloist.is_some() => Ok(()),
             PlaybackResume::Session(snapshot) => {
                 self.spirc.restore_playback(snapshot).map_err(Into::into)
             }
@@ -895,9 +875,6 @@ impl Engine {
     }
 
     pub fn command(&self, command: PlayerCommand) -> Result<()> {
-        if let Some(soloist) = &self.soloist {
-            return self.send_soloist(soloist, command);
-        }
         if matches!(command, PlayerCommand::Load(_) | PlayerCommand::Transfer) {
             // Something else chosen replaces the song a dropped session left.
             self.stop_carrying();
@@ -917,9 +894,6 @@ impl Engine {
     }
 
     fn send_command(&self, command: PlayerCommand) -> Result<()> {
-        if let Some(soloist) = &self.soloist {
-            return self.send_soloist(soloist, command);
-        }
         let spirc = &self.spirc;
         match command {
             PlayerCommand::Toggle => spirc.play_pause()?,
@@ -927,6 +901,9 @@ impl Engine {
             PlayerCommand::Previous => spirc.prev()?,
             PlayerCommand::ClearQueue => spirc.clear_queue()?,
             PlayerCommand::AddToQueue(uri) => spirc.add_to_queue(SpotifyUri::from_uri(&uri)?)?,
+            PlayerCommand::RemoveNextTrack { index, uri } => {
+                spirc.remove_next_track(index, SpotifyUri::from_uri(&uri)?)?
+            }
             PlayerCommand::Seek(position_ms) => spirc.set_position_ms(position_ms)?,
             PlayerCommand::Volume(volume) => self.note_volume(volume, false)?,
             PlayerCommand::VolumePreview(volume) => self.note_volume(volume, true)?,
@@ -971,80 +948,6 @@ impl Engine {
                 };
                 spirc.activate()?;
                 spirc.load(request)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Engine {
-    fn soloist_queue(&self) -> Result<&crate::soloist::queue::Writer> {
-        self.soloist_queue
-            .as_ref()
-            .context("Spotify Soloist's queue cannot be changed")
-    }
-
-    /// A command for Soloist, through its API or, for the queue and loads,
-    /// Connect.
-    fn send_soloist(
-        &self,
-        soloist: &Arc<crate::soloist::Soloist>,
-        command: PlayerCommand,
-    ) -> Result<()> {
-        use crate::soloist::queue::Op;
-        use serde_json::json;
-        match command {
-            PlayerCommand::Toggle => {
-                let playing = {
-                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let playing = state.playback == Playback::Playing;
-                    // Shown at once; Soloist's event confirms it.
-                    if playing {
-                        state.position_ms = state.position_now();
-                        state.position_at = None;
-                        state.playback = Playback::Paused;
-                    }
-                    playing
-                };
-                soloist.send(if playing { "pause" } else { "play" }, json!({}))?;
-            }
-            PlayerCommand::Next => soloist.send("skip_next", json!({}))?,
-            PlayerCommand::Previous => soloist.send("skip_prev", json!({}))?,
-            PlayerCommand::ClearQueue => self.soloist_queue()?.send(Op::Clear)?,
-            PlayerCommand::AddToQueue(uri) => {
-                if !matches!(crate::util::uri_kind(&uri), Some("track" | "episode")) {
-                    anyhow::bail!("Spotify Soloist can only queue songs and episodes");
-                }
-                self.soloist_queue()?.send(Op::Add(uri))?;
-            }
-            PlayerCommand::Seek(position_ms) => {
-                soloist.send("seek", json!({ "position_ms": position_ms }))?;
-            }
-            PlayerCommand::Volume(volume) => self.note_volume(volume, false)?,
-            PlayerCommand::VolumePreview(volume) => self.note_volume(volume, true)?,
-            PlayerCommand::Shuffle(enabled) => {
-                soloist.send("set_shuffle", json!({ "enabled": enabled }))?;
-            }
-            PlayerCommand::Repeat(mode) => soloist.set_repeat(mode)?,
-            PlayerCommand::Transfer => {
-                soloist.claim();
-                soloist.send("activate", json!({}))?;
-            }
-            PlayerCommand::Load(spec) => {
-                if spec.context_uri.is_none() && spec.uris.is_empty() {
-                    anyhow::bail!("nothing to play");
-                }
-                soloist.claim();
-                {
-                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    state.loading = true;
-                    if state.playback == Playback::Stopped {
-                        state.playback = Playback::Loading;
-                    }
-                }
-                let runtime =
-                    tokio::runtime::Handle::try_current().context("no runtime to load on")?;
-                runtime.spawn(Arc::clone(soloist).load(self.session.clone(), spec));
             }
         }
         Ok(())
@@ -1515,6 +1418,38 @@ fn decode_folder_name(encoded: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The request Spotify's own client makes for a track's lyrics, which names
+/// the album cover. Every lookup without the cover came back 404, so it stays
+/// only for a track whose cover could not be read.
+fn lyrics_endpoint(id: &SpotifyId, cover: Option<&FileId>) -> String {
+    let track = id.to_base62();
+    let query = "format=json&vocalRemoval=false&market=from_token";
+    match cover {
+        Some(cover) => {
+            format!("/color-lyrics/v2/track/{track}/image/spotify:image:{cover}?{query}")
+        }
+        None => format!("/color-lyrics/v2/track/{track}?{query}"),
+    }
+}
+
+/// What came back for a lyrics request, and what to log of it: its shape and
+/// size, never its words.
+fn read_lyrics(bytes: &[u8]) -> (Option<serde_json::Value>, String) {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (None, format!("unparseable, {} bytes", bytes.len()));
+    };
+    let lines = json
+        .get("lyrics")
+        .and_then(|lyrics| lyrics.get("lines"))
+        .and_then(|lines| lines.as_array())
+        .map(Vec::len);
+    let outcome = match lines {
+        Some(lines) => format!("found, {lines} lines"),
+        None => format!("no lines in the answer, {} bytes", bytes.len()),
+    };
+    (Some(json), outcome)
 }
 
 #[cfg(test)]
@@ -2113,7 +2048,6 @@ mod tests {
             audio_cache_limit: None,
             proxy: crate::settings::ProxyConfig::Off,
             local_files: None,
-            soloist: None,
         };
         let id = config.device_id();
         assert_eq!(id.len(), 40);
@@ -2153,5 +2087,136 @@ mod tests {
     fn an_engine_is_heard_at_the_level_set_last() {
         let set_here = 3276;
         assert_eq!(Heard::at(set_here).level(), set_here);
+    }
+    fn cluster(active: &str, track: &str, playing: bool, volume: u32) -> Cluster {
+        let mut cluster = Cluster::new();
+        cluster.active_device_id = active.into();
+        let state = cluster.player_state.mut_or_insert_default();
+        state.track.mut_or_insert_default().uri = track.into();
+        state.is_playing = playing;
+        let mut device = librespot_protocol::connect::DeviceInfo::new();
+        device.volume = volume;
+        cluster.device.insert(active.into(), device);
+        cluster
+    }
+
+    /// A knob turned on the speaker that plays is news; the position
+    /// heartbeats Spotify pushes in between are not.
+    #[test]
+    fn another_devices_volume_is_news_and_its_heartbeat_is_not() {
+        let before = cluster("sonos", "spotify:track:a", true, 30_000);
+        let shown = ClusterView::of(&before);
+
+        let mut heartbeat = before.clone();
+        let state = heartbeat.player_state.mut_or_insert_default();
+        state.timestamp = 1_000;
+        state.position_as_of_timestamp = 61_000;
+        assert!(!shown.changed_elsewhere(&ClusterView::of(&heartbeat), "this"));
+
+        let louder = cluster("sonos", "spotify:track:a", true, 32_000);
+        assert!(shown.changed_elsewhere(&ClusterView::of(&louder), "this"));
+        assert_eq!(shown.volume_only(&ClusterView::of(&louder)), Some(32_000));
+    }
+
+    /// A new volume alone is shown as pushed; with anything else it waits
+    /// for the poll, which brings both.
+    #[test]
+    fn a_volume_alone_is_carried_and_with_more_it_is_polled() {
+        let shown = ClusterView::of(&cluster("sonos", "spotify:track:a", true, 30_000));
+        for next in [
+            cluster("phone", "spotify:track:a", true, 32_000),
+            cluster("sonos", "spotify:track:b", true, 32_000),
+            cluster("sonos", "spotify:track:a", false, 32_000),
+        ] {
+            assert_eq!(shown.volume_only(&ClusterView::of(&next)), None);
+        }
+        let mut gone = cluster("sonos", "spotify:track:a", true, 30_000);
+        gone.device.clear();
+        assert_eq!(shown.volume_only(&ClusterView::of(&gone)), None);
+    }
+
+    #[test]
+    fn a_switch_pause_or_new_song_elsewhere_is_news() {
+        let shown = ClusterView::of(&cluster("sonos", "spotify:track:a", true, 30_000));
+        for next in [
+            cluster("phone", "spotify:track:a", true, 30_000),
+            cluster("sonos", "spotify:track:a", false, 30_000),
+            cluster("sonos", "spotify:track:b", true, 30_000),
+        ] {
+            assert!(shown.changed_elsewhere(&ClusterView::of(&next), "this"));
+        }
+        let mut shuffled = cluster("sonos", "spotify:track:a", true, 30_000);
+        shuffled
+            .player_state
+            .mut_or_insert_default()
+            .options
+            .mut_or_insert_default()
+            .shuffling_context = true;
+        assert!(shown.changed_elsewhere(&ClusterView::of(&shuffled), "this"));
+        // Another collection started at the same song changes Playing from.
+        let mut playlist = cluster("sonos", "spotify:track:a", true, 30_000);
+        playlist.player_state.mut_or_insert_default().context_uri = "spotify:playlist:b".into();
+        assert!(shown.changed_elsewhere(&ClusterView::of(&playlist), "this"));
+    }
+
+    /// The first push after connecting is often already a change on another
+    /// device, such as a pause on the phone, so it is news and polls.
+    #[test]
+    fn the_first_push_after_connecting_is_news() {
+        let first = ClusterView::of(&cluster("sonos", "spotify:track:a", false, 30_000));
+        assert!(ClusterView::default().changed_elsewhere(&first, "this"));
+        assert_eq!(ClusterView::default().volume_only(&first), None);
+    }
+
+    /// While this device plays, its own events carry every change, so its
+    /// pushes ask for no poll. Playback leaving it, or arriving, does.
+    #[test]
+    fn this_devices_own_playback_is_not_news_but_leaving_it_is() {
+        let ours = ClusterView::of(&cluster("this", "spotify:track:a", true, 30_000));
+        let next_song = ClusterView::of(&cluster("this", "spotify:track:b", true, 20_000));
+        assert!(!ours.changed_elsewhere(&next_song, "this"));
+
+        let elsewhere = ClusterView::of(&cluster("sonos", "spotify:track:b", true, 20_000));
+        assert!(ours.changed_elsewhere(&elsewhere, "this"));
+        assert!(elsewhere.changed_elsewhere(&ours, "this"));
+    }
+
+    /// The log says which of the ways to no lyrics it was, without the words.
+    #[test]
+    fn a_lyrics_answer_is_described_by_its_shape_and_never_its_words() {
+        let (json, outcome) = read_lyrics(b"<html>secret</html>");
+        assert!(json.is_none());
+        assert_eq!(outcome, "unparseable, 19 bytes");
+        assert_eq!(read_lyrics(b"").1, "unparseable, 0 bytes");
+
+        let body = br#"{"lyrics":{"lines":[{"words":"secret"},{"words":"words"}]}}"#;
+        let (json, outcome) = read_lyrics(body);
+        assert!(json.is_some());
+        assert_eq!(outcome, "found, 2 lines");
+
+        let (json, outcome) = read_lyrics(b"{\"message\":\"secret\"}");
+        assert!(json.is_some(), "a body the caller still gets to read");
+        assert_eq!(outcome, "no lines in the answer, 20 bytes");
+    }
+
+    /// The official client's request, cover included; librespot adds its
+    /// `product`, `country` and `salt` after an `&`.
+    #[test]
+    fn the_lyrics_request_names_the_album_cover() {
+        let id = SpotifyId::from_base62("4uLU6hMCjMI75M1A2tKUQC").unwrap();
+        let cover = FileId::from_raw(&[0xab; 20]);
+        assert_eq!(
+            lyrics_endpoint(&id, Some(&cover)),
+            format!(
+                "/color-lyrics/v2/track/4uLU6hMCjMI75M1A2tKUQC/image/spotify:image:{}\
+                 ?format=json&vocalRemoval=false&market=from_token",
+                "ab".repeat(20)
+            )
+        );
+        assert_eq!(
+            lyrics_endpoint(&id, None),
+            "/color-lyrics/v2/track/4uLU6hMCjMI75M1A2tKUQC\
+             ?format=json&vocalRemoval=false&market=from_token"
+        );
     }
 }

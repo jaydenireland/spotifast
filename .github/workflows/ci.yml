@@ -177,7 +177,8 @@ jobs:
         run: mbx test --locked --all-targets --all-features
       - name: Native credential store (dummy grants)
         if: runner.os == 'Windows' || runner.os == 'macOS'
-        timeout-minutes: 2
+        # Switching feature sets can relink the test binary on a cold runner.
+        timeout-minutes: 5
         run: mbx test --locked --lib credentials::tests::native_store_round_trip -- --ignored --exact
       - name: Documentation tests
         run: mbx test --locked --all-features --doc
@@ -220,7 +221,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "$env:RUNNER_TEMP\wix" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
           $env:PATH = "$env:RUNNER_TEMP\wix;$env:PATH"
-          gem install native-packages --version 0.10.0 --no-document
+          gem install native-packages --version 0.11.0 --no-document
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $target, $id = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64-pc-windows-msvc', 'windows-arm64' } else { 'x86_64-pc-windows-msvc', 'windows-amd64' }
@@ -300,8 +301,14 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Pull requests and the merge queue check that the docs build; the Docs
+    # workflow builds and deploys them from main.
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The newest release tag is built at / and needs the full history.
+          fetch-depth: 0
 
       - uses: ruby/setup-ruby@v1
         with:
@@ -314,4 +321,4 @@ jobs:
         env:
           JEKYLL_ENV: production
         run: |
-          bundle exec jekyll build --destination "$RUNNER_TEMP/spotifast-site"
+          bundle exec jekyll-vitepress build --destination "$RUNNER_TEMP/spotifast-site"

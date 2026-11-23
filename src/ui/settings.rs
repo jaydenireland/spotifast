@@ -1,6 +1,6 @@
 //! The Settings page.
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2};
+use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2, vec2};
 
 use crate::api::models::pick_image;
 use crate::app::App;
@@ -8,18 +8,16 @@ use crate::i18n::{gettext, ngettext, pgettext};
 use crate::model::{Action, Dialog};
 use crate::settings::{LanguageChoice, ProxyMode, ThemeChoice};
 use crate::theme::{self, Icon, Palette};
+use crate::winamp::SkinKind;
 
 use super::widgets;
 
 const PLAYBACK_DIRTY_ID: &str = "playback-settings-dirty";
-/// The Soloist API key being typed; in memory only until saved.
-const SOLOIST_KEY_INPUT_ID: &str = "soloist-key-input";
-/// A saved Soloist API key is being replaced.
-const SOLOIST_KEY_EDITING_ID: &str = "soloist-key-editing";
-/// When Soloist began waiting to be picked in Spotify's app.
-const SOLOIST_WAITING_SINCE_ID: &str = "soloist-waiting-since";
 pub(crate) const PERSONAL_APP_FOCUS_ID: &str = "focus-personal-app-setup";
-pub(crate) const SETTINGS_FILTER_ID: &str = "settings-filter";
+const SETTINGS_FILTER_ID: &str = "settings-filter";
+
+use super::skin_cards::{self, Card};
+use crate::skin_previews::BUILT_IN;
 
 /// Whether a settings row matches the filter query (case-insensitive).
 /// An empty query matches everything, so the page reads exactly as
@@ -34,17 +32,14 @@ pub(crate) fn row_matches(needle: &str, title: &str, description: &str) -> bool 
 
 /// Text shared by section selection and the rendered row. Conditional rows
 /// participate only on the platforms and account states where they exist.
-struct RowText<'a> {
+pub(super) struct RowText<'a> {
     title: std::borrow::Cow<'a, str>,
     description: std::borrow::Cow<'a, str>,
     available: bool,
-    /// Why its control is greyed out, shown on hover: a setting Spotify
-    /// Soloist ignores while Soloist plays. `None` when it can be used.
-    disabled: Option<std::borrow::Cow<'a, str>>,
 }
 
 impl<'a> RowText<'a> {
-    fn new(
+    pub(super) fn new(
         title: impl Into<std::borrow::Cow<'a, str>>,
         description: impl Into<std::borrow::Cow<'a, str>>,
     ) -> Self {
@@ -52,22 +47,11 @@ impl<'a> RowText<'a> {
             title: title.into(),
             description: description.into(),
             available: true,
-            disabled: None,
         }
     }
 
-    fn when(mut self, available: bool) -> Self {
+    pub(super) fn when(mut self, available: bool) -> Self {
         self.available = available;
-        self
-    }
-
-    /// A setting of librespot's player: while Spotify Soloist plays, its
-    /// control is greyed out and hovering the row says why. Its value stays
-    /// for when librespot plays again.
-    fn librespot_only(mut self, locale: crate::i18n::Locale, soloist_plays: bool) -> Self {
-        if soloist_plays {
-            self.disabled = Some(gettext(locale, "Not used while Spotify Soloist plays."));
-        }
         self
     }
 
@@ -156,7 +140,7 @@ fn section_matches(needle: &str, title: &str, rows: &[RowText<'_>]) -> bool {
     rows.iter().any(|row| row.matches(&needle, title))
 }
 
-fn filtered_row(
+pub(super) fn filtered_row(
     ui: &mut egui::Ui,
     palette: &Palette,
     needle: &str,
@@ -164,7 +148,22 @@ fn filtered_row(
     row: &RowText<'_>,
     control: impl FnOnce(&mut egui::Ui),
 ) {
-    filtered_row_sized(ui, palette, needle, section, row, 0.0, control);
+    if row.matches(needle, section) {
+        widgets::setting_row(ui, palette, &row.title, &row.description, control);
+    }
+}
+
+/// `filtered_row` for a row with no control.
+pub(super) fn filtered_note(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    needle: &str,
+    section: &str,
+    row: &RowText<'_>,
+) {
+    if row.matches(needle, section) {
+        widgets::setting_note(ui, palette, &row.title, &row.description);
+    }
 }
 
 /// `filtered_row` for a control that needs `control_width` points.
@@ -177,27 +176,15 @@ fn filtered_row_sized(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui),
 ) {
-    if !row.matches(needle, section) {
-        return;
-    }
-    let draw = |ui: &mut egui::Ui| {
+    if row.matches(needle, section) {
         widgets::setting_row_sized(
             ui,
             palette,
             &row.title,
             &row.description,
             control_width,
-            |ui| {
-                ui.add_enabled_ui(row.disabled.is_none(), control);
-            },
+            control,
         );
-    };
-    match &row.disabled {
-        // The whole row, text and control, says why on hover.
-        Some(reason) => {
-            ui.scope(draw).response.on_hover_text(reason.as_ref());
-        }
-        None => draw(ui),
     }
 }
 
@@ -335,6 +322,38 @@ fn frame_rate_dial(
     }
 }
 
+/// A line of explanation under a skin part's title, wrapped to the width
+/// like a setting row's description.
+fn skin_note(ui: &mut egui::Ui, palette: &Palette, text: &str) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .font(theme::regular(12.5))
+                .color(palette.secondary),
+        )
+        .wrap(),
+    );
+}
+
+/// One kind of skin inside the mini player's section: a title that stands
+/// out, and what belongs to it underneath.
+fn skin_part(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(vec2(4.0, 22.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), palette.accent);
+        theme::text(ui, title, theme::bold(18.0), palette.text);
+    });
+    ui.add_space(6.0);
+    add_contents(ui);
+    ui.add_space(14.0);
+}
+
 fn section(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -367,434 +386,6 @@ fn section(
     ui.add_space(8.0);
 }
 
-/// How long Soloist waits to be picked in Spotify's app before Settings
-/// offers to start it again, in seconds.
-const PAIRING_PATIENCE: f64 = 30.0;
-
-/// A Soloist row that can be the next thing the listener has to do; its
-/// button is the section's primary one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SoloistStep {
-    Program,
-    Key,
-}
-
-/// The Spotify Soloist section: the switch, whose description says what
-/// Soloist is doing or needs next (pairing included, while Soloist waits
-/// for it), then its program and its key. The button of the row that needs
-/// the listener next is the primary one.
-fn soloist_section(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    needle: &str,
-    changed: &mut bool,
-    playback_dirty: &mut bool,
-    any_visible: &mut bool,
-) {
-    use crate::settings::SoloistUse;
-    use crate::soloist::{Readiness, Status};
-    let palette = app.palette;
-    let locale = app.locale;
-    let title = gettext(locale, "Spotify Soloist");
-    let install = app.soloist_install.clone();
-    let overridden = install.as_ref().is_some_and(|install| install.overridden);
-    // Spotify publishes a build for this computer, and the one in use is
-    // not set by hand.
-    let downloadable = crate::soloist::ARCHIVE.is_some() && !overridden;
-    let downloading = app.soloist_downloading;
-    let on = app.settings.soloist == SoloistUse::Always;
-    let status = crate::soloist::status(
-        on,
-        app.soloist_starting,
-        &app.local_playback,
-        app.local.error.as_deref(),
-    );
-    let key_saved = install.as_ref().is_some_and(|install| install.key_saved);
-    let account = app.user_id().map(str::to_string);
-    let now = jiff::Timestamp::now();
-    let readiness = crate::soloist::readiness(&crate::soloist::Facts {
-        install: install.as_ref(),
-        key_saved,
-        account: account.as_deref(),
-        signed_out: status == Status::WaitingForPairing,
-        now,
-    });
-    let device_name = crate::player::soloist_device_name(&app.settings.device_name);
-    let found = install.as_ref().and_then(|install| install.binary.clone());
-    let build = install.as_ref().and_then(|install| install.build.clone());
-    let date = |at: jiff::Timestamp| {
-        let day = at
-            .to_zoned(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d")
-            .to_string();
-        crate::util::format_date(locale, &day)
-    };
-    let unavailable = crate::soloist::ARCHIVE.is_none() && !overridden;
-    // `SPOTIFAST_SOLOIST` names a file that is not there.
-    let override_missing = overridden && found.is_none();
-    let expired = readiness == Readiness::Expired;
-    let key_suspect =
-        matches!(&status, Status::Failed(error) if crate::soloist::is_key_suspect(error));
-    let build_waiting = app.soloist_build_waiting && status == Status::Playing;
-
-    // How long Soloist has waited to be picked, for the offer to restart it.
-    let waiting_id = egui::Id::new(SOLOIST_WAITING_SINCE_ID);
-    let stuck = if status == Status::WaitingForPairing {
-        let time = ui.input(|input| input.time);
-        let since = ui.data_mut(|data| *data.get_temp_mut_or_insert_with(waiting_id, || time));
-        let waited = time - since;
-        if waited < PAIRING_PATIENCE {
-            ui.ctx()
-                .request_repaint_after_secs((PAIRING_PATIENCE - waited) as f32);
-        }
-        waited >= PAIRING_PATIENCE
-    } else {
-        ui.data_mut(|data| data.remove::<f64>(waiting_id));
-        false
-    };
-
-    // The row that needs the listener next.
-    let next = match readiness {
-        _ if override_missing || expired || build_waiting => Some(SoloistStep::Program),
-        Readiness::NotFound | Readiness::ExpiringSoon { .. } => Some(SoloistStep::Program),
-        Readiness::NeedsKey => Some(SoloistStep::Key),
-        _ if key_suspect => Some(SoloistStep::Key),
-        _ => None,
-    };
-
-    // What Soloist is doing, or what it needs next.
-    let use_detail = match (&status, &readiness) {
-        (_, Readiness::Checking) => gettext(locale, "Looking for Soloist…").into_owned(),
-        _ if unavailable => gettext(
-            locale,
-            "Spotify publishes no Soloist build for this computer.",
-        )
-        .into_owned(),
-        // Translators: {variable} is the name of an environment variable.
-        _ if override_missing => gettext(locale, "{variable} names a missing file.")
-            .replace("{variable}", crate::soloist::BINARY_ENV),
-        (_, Readiness::Expired) => gettext(locale, "This build has expired.").into_owned(),
-        (_, Readiness::NotFound) => gettext(locale, "Download Soloist first.").into_owned(),
-        (_, Readiness::NeedsKey) => gettext(locale, "Add your API key first.").into_owned(),
-        (Status::Failed(_), _) if key_suspect => gettext(
-            locale,
-            "Soloist didn't start. Spotify may have rejected the API key.",
-        )
-        .into_owned(),
-        (Status::Failed(error), _) => error.clone(),
-        (Status::Starting, _) => gettext(locale, "Starting…").into_owned(),
-        (Status::WaitingForPairing, _) if stuck => gettext(
-            locale,
-            "Not showing up on your phone? Check it's on the same Wi-Fi, or restart Soloist.",
-        )
-        .into_owned(),
-        // Translators: {name} is how Spotify Soloist appears in Spotify Connect.
-        (Status::WaitingForPairing, _) => gettext(
-            locale,
-            "Waiting to be picked: choose {name} in the Spotify app on your phone, on the same Wi-Fi.",
-        )
-        .replace("{name}", &device_name),
-        // Translators: {name} is how Spotify Soloist appears in Spotify Connect.
-        (status, Readiness::OtherAccount) if *status != Status::Off => gettext(
-            locale,
-            "Paired with another account. Choose {name} in the Spotify app while signed in to this one.",
-        )
-        .replace("{name}", &device_name),
-        (Status::NoPlayback, _) => {
-            gettext(locale, "Plays once local playback is set up.").into_owned()
-        }
-        (Status::Off, _) => gettext(
-            locale,
-            "Play through Spotify's own player when Spotify refuses librespot songs.",
-        )
-        .into_owned(),
-        // Translators: {name} is how Spotify Soloist appears in Spotify Connect.
-        _ => gettext(locale, "Playing as {name}.").replace("{name}", &device_name),
-    };
-    // Starting it again can help once it failed with everything in place.
-    let try_again = matches!(status, Status::Failed(_)) && next != Some(SoloistStep::Program);
-
-    let build_line = build.as_ref().map(|build| {
-        let days = crate::soloist::days_left(build, now);
-        if days < 0 {
-            // Translators: {version} is a version number, {date} the day it stopped working.
-            gettext(locale, "{version} · expired {date}")
-                .replace("{version}", &build.version)
-                .replace("{date}", &date(build.expires()))
-        } else if days < crate::soloist::EXPIRY_WARNING_DAYS {
-            ngettext(
-                locale,
-                // Translators: {version} is a version number, {count} the days until it stops working.
-                "{version} · expires in {count} day",
-                "{version} · expires in {count} days",
-                days as u32,
-            )
-            .replace("{version}", &build.version)
-            .replace("{count}", &days.to_string())
-        } else {
-            // Translators: {version} is a version number, {date} the day it stops working.
-            gettext(locale, "{version} · expires {date}")
-                .replace("{version}", &build.version)
-                .replace("{date}", &date(build.expires()))
-        }
-    });
-    let program_detail = match (&app.soloist_downloaded, &found, build_line) {
-        _ if downloading => String::new(),
-        _ if override_missing => std::env::var_os(crate::soloist::BINARY_ENV)
-            .map(|path| std::path::PathBuf::from(path).display().to_string())
-            .unwrap_or_default(),
-        // Translators: {build} is the version and expiry line, {error} says why the download failed.
-        (Some(Err(error)), _, Some(line)) => gettext(locale, "{build} · download failed: {error}")
-            .replace("{build}", &line)
-            .replace("{error}", error),
-        // Translators: {error} says why the download failed.
-        (Some(Err(error)), _, None) => {
-            gettext(locale, "Download failed: {error}").replace("{error}", error)
-        }
-        // Translators: {build} is the version and expiry line, {variable} an environment variable.
-        (_, Some(_), Some(line)) if overridden => gettext(locale, "{build} · from {variable}")
-            .replace("{build}", &line)
-            .replace("{variable}", crate::soloist::BINARY_ENV),
-        // Translators: {build} is the version and expiry line before it.
-        (_, Some(_), Some(line)) if build_waiting => {
-            gettext(locale, "{build} · ready after a restart").replace("{build}", &line)
-        }
-        // Translators: {build} is the version and expiry line before it.
-        (Some(Ok(downloaded)), Some(_), Some(line)) if !downloaded.new => {
-            gettext(locale, "{build} · up to date").replace("{build}", &line)
-        }
-        (_, Some(_), Some(line)) => line,
-        (_, Some(_), None) => gettext(locale, "Version unknown").into_owned(),
-        _ => String::new(),
-    };
-    let key_detail = if key_suspect {
-        gettext(locale, "Spotify may have rejected it.")
-    } else if key_saved {
-        gettext(locale, "Saved.")
-    } else {
-        gettext(locale, "From the Spotify for Developers dashboard.")
-    };
-    // Not there yet: the row is the download, with nothing to say.
-    let program_title = if found.is_none() && !override_missing {
-        gettext(locale, "Download")
-    } else {
-        gettext(locale, "Program")
-    };
-    let rows = [
-        RowText::new(gettext(locale, "Use Soloist"), use_detail),
-        RowText::new(program_title, program_detail).when(!unavailable),
-        RowText::new(gettext(locale, "API key"), key_detail).when(!unavailable),
-        // Pairing is told on the switch, while Soloist waits for it; a
-        // search for it finds the switch.
-        RowText::new(gettext(locale, "Pairing"), "").when(!unavailable),
-    ];
-    if !section_matches(needle, &title, &rows) {
-        return;
-    }
-    *any_visible = true;
-    // The download button, primary while Soloist needs it.
-    let download = match readiness {
-        _ if !downloadable || build_waiting => None,
-        Readiness::Checking if !downloading => None,
-        _ if downloading => Some(gettext(locale, "Downloading…")),
-        Readiness::NotFound => Some(gettext(locale, "Download from Spotify")),
-        Readiness::Expired | Readiness::ExpiringSoon { .. } => {
-            Some(gettext(locale, "Update from Spotify"))
-        }
-        _ => Some(gettext(locale, "Check for an update")),
-    };
-    // Turning it on needs Soloist and its key; turning it off never waits.
-    let switchable = on || (found.is_some() && !expired && key_saved);
-    let use_needle = if rows[3].matches(&needle.trim().to_lowercase(), &title) {
-        ""
-    } else {
-        needle
-    };
-    section(ui, &palette, &title, |ui| {
-        filtered_row(ui, &palette, use_needle, &title, &rows[0], |ui| {
-            let mut wanted = on;
-            let use_soloist = gettext(locale, "Use Soloist");
-            let toggled = ui
-                .add_enabled_ui(switchable, |ui| {
-                    widgets::switch(ui, &palette, &use_soloist, &mut wanted)
-                })
-                .inner
-                .changed();
-            if toggled {
-                app.settings.soloist = if wanted {
-                    SoloistUse::Always
-                } else {
-                    SoloistUse::Off
-                };
-                *changed = true;
-                // Applied at once, with any playback setting waiting to be.
-                app.actions.push(Action::RestartEngine);
-                *playback_dirty = false;
-            }
-            if try_again
-                && theme::soft_button(ui, &palette, None, &gettext(locale, "Try again"), false)
-                    .clicked()
-            {
-                app.actions.push(Action::RestartSoloist);
-            }
-            if stuck
-                && theme::soft_button(
-                    ui,
-                    &palette,
-                    None,
-                    &gettext(locale, "Restart Soloist"),
-                    false,
-                )
-                .clicked()
-            {
-                ui.data_mut(|data| data.remove::<f64>(waiting_id));
-                app.actions.push(Action::RestartSoloist);
-            }
-        });
-        let program_next = next == Some(SoloistStep::Program);
-        filtered_row(ui, &palette, needle, &title, &rows[1], |ui| {
-            // Laid right to left: the first button sits at the edge.
-            if build_waiting {
-                if theme::pill_button(ui, &palette, &gettext(locale, "Restart to use it"), true)
-                    .clicked()
-                {
-                    app.actions.push(Action::RestartSoloist);
-                }
-            } else if let Some(label) = &download {
-                let clicked = ui
-                    .add_enabled_ui(!downloading, |ui| {
-                        if program_next {
-                            theme::pill_button(ui, &palette, label, true)
-                        } else {
-                            theme::soft_button(ui, &palette, None, label, false)
-                        }
-                    })
-                    .inner
-                    .clicked();
-                if clicked {
-                    app.actions.push(Action::DownloadSoloist);
-                }
-            }
-            if found.is_none()
-                && !override_missing
-                && theme::soft_button(
-                    ui,
-                    &palette,
-                    None,
-                    &gettext(locale, "Spotify's terms"),
-                    false,
-                )
-                .clicked()
-            {
-                app.actions
-                    .push(Action::OpenUrl(crate::soloist::DOWNLOADS_URL.into()));
-            }
-        });
-        let key_next = next == Some(SoloistStep::Key);
-        filtered_row(ui, &palette, needle, &title, &rows[2], |ui| {
-            soloist_key_controls(app, ui, key_saved && !key_suspect, key_next);
-        });
-    });
-}
-
-/// The API key's controls: the field to paste one in, while none is saved
-/// or a new one is wanted, and Replace and Remove once one is. `primary`:
-/// the key is what Soloist needs next.
-fn soloist_key_controls(app: &mut App, ui: &mut egui::Ui, saved: bool, primary: bool) {
-    let palette = app.palette;
-    let locale = app.locale;
-    let editing_id = egui::Id::new(SOLOIST_KEY_EDITING_ID);
-    let editing = !saved || ui.data(|data| data.get_temp::<bool>(editing_id).unwrap_or(false));
-    // Laid right to left: the first control sits at the edge.
-    if !editing {
-        if theme::soft_button(ui, &palette, None, &gettext(locale, "Remove"), false).clicked() {
-            app.actions.push(Action::SaveSoloistKey(None));
-        }
-        if theme::soft_button(ui, &palette, None, &gettext(locale, "Replace"), false).clicked() {
-            ui.data_mut(|data| data.insert_temp(editing_id, true));
-        }
-        return;
-    }
-    let input_id = egui::Id::new(SOLOIST_KEY_INPUT_ID);
-    let mut key = ui
-        .data(|data| data.get_temp::<String>(input_id))
-        .unwrap_or_default();
-    let save = gettext(locale, "Save key");
-    let mut submitted = if primary {
-        theme::pill_button(ui, &palette, &save, true)
-    } else {
-        theme::soft_button(ui, &palette, None, &save, false)
-    }
-    .clicked();
-    if saved && theme::soft_button(ui, &palette, None, &gettext(locale, "Cancel"), false).clicked()
-    {
-        key.clear();
-        ui.data_mut(|data| data.insert_temp(editing_id, false));
-    }
-    Frame::new()
-        .fill(palette.surface)
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            let field = widgets::text_edit(
-                ui,
-                locale,
-                egui::TextEdit::singleline(&mut key)
-                    .password(true)
-                    .font(theme::regular(14.0))
-                    .frame(egui::Frame::NONE)
-                    .desired_width(160.0),
-            );
-            submitted |=
-                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        });
-    // Where the key is made, beside the field it goes in.
-    if theme::icon_button(
-        ui,
-        Icon::ExternalLink,
-        15.0,
-        palette.secondary,
-        palette.text,
-        &gettext(locale, "Open the Spotify for Developers dashboard"),
-    )
-    .clicked()
-    {
-        app.actions
-            .push(Action::OpenUrl(crate::soloist::DASHBOARD_URL.into()));
-    }
-    if submitted && !key.trim().is_empty() {
-        app.actions
-            .push(Action::SaveSoloistKey(Some(crate::soloist::ApiKey(
-                key.trim().to_string(),
-            ))));
-        key.clear();
-        ui.data_mut(|data| data.insert_temp(editing_id, false));
-    }
-    ui.data_mut(|data| data.insert_temp(input_id, key));
-}
-
-/// `section` for one that only works with librespot's player: while Spotify
-/// Soloist plays, its controls are greyed out and hovering them gives
-/// `notice`, the reason. It reads the same either way.
-fn librespot_section(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    title: &str,
-    notice: Option<&str>,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) {
-    section(ui, palette, title, |ui| match notice {
-        Some(notice) => {
-            ui.scope(|ui| {
-                ui.add_enabled_ui(false, add_contents);
-            })
-            .response
-            .on_hover_text(notice);
-        }
-        None => add_contents(ui),
-    });
-}
-
 /// What the local files row says: the folder and how many songs it holds,
 /// or what a folder is for.
 fn local_files_detail(app: &App) -> String {
@@ -822,6 +413,51 @@ fn local_files_detail(app: &App) -> String {
     }
 }
 
+/// Soloist supplies audio, while this separate Spotify approval supplies
+/// library features. Reuse the existing grant without changing players.
+pub(super) fn spotify_access_control(app: &mut App, ui: &mut egui::Ui) {
+    use crate::backend::LocalPlayback;
+    let locale = app.locale;
+    let palette = app.palette;
+    let (status, busy, action) = match &app.local_playback {
+        LocalPlayback::Ready { .. } => (gettext(locale, "Connected"), false, None),
+        LocalPlayback::Authorizing => (
+            gettext(locale, "Finish authorizing in your browser."),
+            true,
+            None,
+        ),
+        LocalPlayback::Connecting => (gettext(locale, "Connecting to Spotify…"), true, None),
+        LocalPlayback::WaitingForNetwork => (gettext(locale, "Waiting for network…"), true, None),
+        LocalPlayback::Unavailable => ("".into(), false, Some(gettext(locale, "Authorize"))),
+        LocalPlayback::Failed(_) => ("".into(), false, Some(gettext(locale, "Try again"))),
+    };
+    if let Some(action) = action {
+        let mut response = theme::pill_button(ui, &palette, &action, true);
+        if let LocalPlayback::Failed(error) = &app.local_playback {
+            response = response.on_hover_text(error);
+        }
+        if response.clicked() {
+            app.actions.push(Action::EnablePlayback);
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            if busy {
+                ui.add(egui::Spinner::new().size(14.0).color(palette.secondary));
+            }
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                &status,
+                theme::regular(13.0),
+                palette.secondary,
+                ui.available_width(),
+                usize::MAX,
+                None,
+            );
+            ui.add(egui::Label::new(galley));
+        });
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let locale = app.locale;
@@ -833,6 +469,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         palette.text,
     );
     ui.add_space(4.0);
+    #[cfg(feature = "demo")]
+    if let Some(filter) = app.winamp.demo_settings_filter.take() {
+        ui.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_FILTER_ID), filter));
+    }
     let mut filter = ui
         .data(|data| data.get_temp::<String>(egui::Id::new(SETTINGS_FILTER_ID)))
         .unwrap_or_default();
@@ -848,14 +488,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let needle = filter.trim().to_lowercase();
     ui.data_mut(|data| data.insert_temp(egui::Id::new(SETTINGS_FILTER_ID), filter));
     ui.add_space(4.0);
-    // Settings of librespot's player are greyed out while Soloist plays.
-    let soloist_plays = app.settings.soloist == crate::settings::SoloistUse::Always;
-    let soloist_notice = soloist_plays.then(|| {
-        gettext(
-            locale,
-            "Not used while Spotify Soloist plays: it plays the audio itself, so Spotifast cannot shape or show it.",
-        )
-    });
     let dirty_id = egui::Id::new(PLAYBACK_DIRTY_ID);
     let mut playback_dirty = ui
         .data(|data| data.get_temp::<bool>(dirty_id))
@@ -866,6 +498,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or(false);
     let mut changed = false;
     let mut any_visible = false;
+    let soloist = gettext(locale, "Spotify Soloist");
+    let soloist_rows = super::soloist::rows(app);
+    let soloist_keywords = row_matches(
+        &needle,
+        &soloist,
+        &gettext(locale, "Playback lossless setup key download updates"),
+    );
+    if soloist_keywords || section_matches(&needle, &soloist, &soloist_rows) {
+        any_visible = true;
+        // A word only the section knows shows it whole.
+        let rows_needle = if soloist_keywords {
+            ""
+        } else {
+            needle.as_str()
+        };
+        section(ui, &palette, &soloist, |ui| {
+            super::soloist::settings(app, ui, rows_needle, &soloist, &soloist_rows);
+        });
+    }
+
     let open_folder = gettext(locale, "Open folder");
 
     let wanted = app
@@ -882,41 +534,44 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let sign_out = gettext(locale, "Sign out");
     let account_rows = [
         RowText::new(
-            gettext(locale, "Personal Spotify app"),
+            gettext(locale, "Spotify registration"),
             if app.shared_grant && !in_use {
                 gettext(
                     locale,
-                    "You're still signed in through the shared app Spotifast used before, which Spotify can stop accepting at any time. Set up your own app to keep listening.",
+                    "You're still on the shared sign-in Spotifast used before, which Spotify can stop accepting at any time. Register Spotifast to keep listening.",
                 )
             } else {
                 gettext(
                     locale,
-                    "Spotifast signs in through your own free Spotify app.",
+                    "Spotifast connects with the Client ID you registered with Spotify.",
                 )
             },
         ),
         RowText::new(
-            gettext(locale, "Create an app"),
+            gettext(locale, "Register Spotifast"),
             gettext(
                 locale,
-                "Create one for free in Spotify's developer dashboard.",
+                "It takes about two minutes in Spotify's developer dashboard.",
             ),
         )
         .when(!in_use),
         RowText::new(
-            gettext(locale, "Personal app ready"),
+            gettext(locale, "Spotifast registered"),
             if app.shared_grant {
                 gettext(
                     locale,
-                    "Supported requests use your app. Other requests use the shared app.",
+                    "Supported requests use your Client ID. Other requests use the shared sign-in.",
                 )
             } else {
-                gettext(locale, "Spotifast uses your app for Spotify's Web API.")
+                gettext(
+                    locale,
+                    "Spotifast uses your Client ID for Spotify's Web API.",
+                )
             },
         )
         .when(in_use),
         RowText::new(
-            gettext(locale, "Authorize your personal app"),
+            gettext(locale, "Authorize your Client ID"),
             gettext(
                 locale,
                 "Spotify opens in your browser to verify the account.",
@@ -1084,16 +739,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Some(gettext(locale, "Enable playback here")),
         ),
     };
-    let playback = gettext(locale, "Playback on this computer");
+    let built_in = !app.settings.soloist_enabled;
+    let audio_processing = app.audio_processing_available();
+    let visualizers = app.visualizers_available();
+    let playback = if built_in {
+        gettext(locale, "Playback on this computer")
+    } else {
+        gettext(locale, "Application")
+    };
     let normalize_volume = gettext(locale, "Normalize volume");
     let autoplay = gettext(locale, "Autoplay");
     let gapless = gettext(locale, "Gapless playback");
     let keep_playing = gettext(locale, "Keep music playing when the window closes");
-    let update_checks = gettext(locale, "Automatic update checks");
     let audio_cache = gettext(locale, "Audio cache");
     let apply_playback = gettext(locale, "Apply and restart playback");
     let apply_playback_note = gettext(locale, "Restart local playback to apply these settings.");
-    let download_updates = gettext(locale, "Download updates automatically");
     let show_in_dock = gettext(locale, "Show in Dock");
     let start_with_computer = gettext(locale, "Start with your computer");
     let start_choice = app.start_with_computer();
@@ -1106,7 +766,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let start_available = app
         .autostart
         .is_some_and(|state| state != fastframe_autostart::State::Unsupported);
-    let playback_rows = [
+    let mut playback_rows = [
         RowText::new(
             // Translators: {status} is a playback state such as Ready or Not set up.
             gettext(locale, "Status: {status}").replace("{status}", &status),
@@ -1119,23 +779,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             gettext(locale, "Audio quality"),
             gettext(locale, "Higher bitrates use more data and cache space."),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             normalize_volume.clone(),
             gettext(locale, "Keep loud and quiet tracks at a similar level."),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             autoplay.clone(),
             gettext(locale, "Keep playing similar songs when your music ends."),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             gapless.clone(),
             gettext(locale, "Play tracks without silence between them."),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             keep_playing.clone(),
             super::keys::platform_shortcut(
@@ -1152,31 +808,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .to_owned(),
         ),
         RowText::new(
-            update_checks.clone(),
-            gettext(locale, "Checks GitHub once a day. No personal data is sent."),
-        ),
-        RowText::new(
             gettext(locale, "Output buffer"),
             gettext(
                 locale,
                 "More buffering can prevent clicks on busy computers. Less buffering makes controls respond sooner.",
             ),
         )
-        .when(cfg!(windows))
-        .librespot_only(locale, soloist_plays),
+        .when(cfg!(windows)),
         RowText::new(
             audio_cache.clone(),
             gettext(locale, "Save downloaded audio for later playback."),
         ),
         RowText::new(apply_playback.clone(), apply_playback_note.clone()).when(playback_dirty),
         RowText::new(gettext(locale, "Playback settings applied"), "").when(!playback_dirty),
-        RowText::new(
-            download_updates.clone(),
-            gettext(
-                locale,
-                "Downloads in the background. You choose when to restart.",
-            ),
-        ),
         RowText::new(
             gettext(locale, "MacBook notch widget"),
             gettext(
@@ -1185,8 +829,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         )
         .when(cfg!(target_os = "macos")),
-        RowText::new(gettext(locale, "Local files"), local_files_detail(app))
-            .librespot_only(locale, soloist_plays),
+        RowText::new(gettext(locale, "Local files"), local_files_detail(app)),
         RowText::new(
             show_in_dock.clone(),
             gettext(
@@ -1203,6 +846,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .when(!cfg!(target_os = "macos")),
         RowText::new(start_with_computer.clone(), start_detail).when(start_available),
     ];
+    for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12] {
+        playback_rows[index].available &= built_in;
+    }
     if section_matches(&needle, &playback, &playback_rows) {
         any_visible = true;
         section(ui, &palette, &playback, |ui| {
@@ -1340,7 +986,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
             // Applied by the app's next pass (App::sync_dock_icon).
             #[cfg(target_os = "macos")]
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[15], |ui| {
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[13], |ui| {
                 if widgets::switch(
                     ui,
                     &palette,
@@ -1370,7 +1016,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     &palette,
                     &needle,
                     &playback,
-                    &playback_rows[16],
+                    &playback_rows[14],
                     choices_width,
                     |ui| {
                         let mut choose = |ui: &mut egui::Ui, icon: TrayIcon, label: &str| {
@@ -1414,12 +1060,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     &palette,
                     &needle,
                     &playback,
-                    &playback_rows[17],
+                    &playback_rows[15],
                     start_choice,
                 );
             }
             #[cfg(target_os = "macos")]
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[13], |ui| {
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[11], |ui| {
                 if widgets::switch(
                     ui,
                     &palette,
@@ -1431,32 +1077,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     changed = true;
                 }
             });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[7], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &update_checks,
-                    &mut app.settings.check_for_updates,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[12], |ui| {
-                if widgets::switch(
-                    ui,
-                    &palette,
-                    &download_updates,
-                    &mut app.settings.download_updates_automatically,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
-            });
             #[cfg(windows)]
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[8], |ui| {
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[7], |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let current = app.settings.audio_buffer_ms;
@@ -1492,7 +1114,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 &palette,
                 &needle,
                 &playback,
-                &playback_rows[14],
+                &playback_rows[12],
                 folder_controls_width,
                 |ui| {
                     // The control area lays out right-to-left: add the rightmost item first.
@@ -1518,7 +1140,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 },
             );
-            filtered_row(ui, &palette, &needle, &playback, &playback_rows[9], |ui| {
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[8], |ui| {
                 // The control area lays out right-to-left: add the rightmost item first.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1550,9 +1172,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 });
             });
             ui.add_space(4.0);
-            if playback_dirty
-                || playback_rows[10].matches(&needle, &playback)
-                || playback_rows[11].matches(&needle, &playback)
+            if built_in
+                && (playback_dirty
+                    || playback_rows[9].matches(&needle, &playback)
+                    || playback_rows[10].matches(&needle, &playback))
             {
                 ui.horizontal(|ui| {
                     if playback_dirty {
@@ -1568,15 +1191,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     }
-
-    soloist_section(
-        app,
-        ui,
-        &needle,
-        &mut changed,
-        &mut playback_dirty,
-        &mut any_visible,
-    );
 
     let appearance = gettext(locale, "Appearance");
     let theme_title = gettext(locale, "Theme");
@@ -1615,7 +1229,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let detail = theme::pair_detail(&app.custom_themes, locale, &app.settings.theme_pair, base);
         RowText::new(title, if detail.is_empty() { usage } else { detail }).when(show_pair)
     };
-    let appearance_rows = [
+    let mut appearance_rows = [
         RowText::new(theme_title.clone(), {
             let detail = theme::catalog_detail(
                 &app.custom_themes,
@@ -1691,13 +1305,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 locale,
                 "Show the song moving behind the player bar's controls while it plays here.",
             ),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             player_bar_vis_click.clone(),
             gettext(locale, "Allow clicks on empty player bar space to cycle the visualizer."),
-        )
-        .librespot_only(locale, soloist_plays),
+        ),
         RowText::new(
             gettext(locale, "Frame rate"),
             gettext(
@@ -1708,6 +1320,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         pair_row(fastframe_theme::Base::Light),
         pair_row(fastframe_theme::Base::Dark),
     ];
+    for index in [8, 9, 10] {
+        appearance_rows[index].available &= visualizers;
+    }
     if section_matches(&needle, &appearance, &appearance_rows) {
         any_visible = true;
         section(ui, &palette, &appearance, |ui| {
@@ -2137,33 +1752,63 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let skins_folder = app.dirs.skins_dir();
-    app.winamp.refresh_choices(&skins_folder);
-    let skins = gettext(locale, "Winamp skins");
+    app.winamp.poll_choices();
+    app.winamp.refresh_choices(&skins_folder, ui.ctx());
+    let mini_player = gettext(locale, "Mini player");
     let always_on_top = gettext(locale, "Always on top");
-    let show_in_taskbar = gettext(locale, "Show Winamp in taskbar");
-    let skins_rows = [
+    let show_in_taskbar = gettext(locale, "Show the mini player in taskbar");
+    let random_skin = gettext(locale, "Random skin");
+    let winamp_title = gettext(locale, "Winamp");
+    let player_title = gettext(locale, "Windows Media Player");
+    let names_of = |kind: SkinKind| {
+        app.winamp
+            .choices
+            .iter()
+            .filter(|choice| choice.kind == kind)
+            .map(|choice| choice.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mini_rows = [
         RowText::new(
-            gettext(locale, "Mini player"),
+            gettext(locale, "Show the mini player"),
             super::keys::platform_shortcut(
                 &gettext(
                     locale,
-                    "Use classic Winamp .wsz skins. Press Ctrl+M or click the skin logo to return. Drop a skin on either window to add it.",
+                    "Use a Winamp or Windows Media Player skin. Press Ctrl+M to return. Drop a skin on either window to add it.",
                 ),
                 &gettext(
                     locale,
-                    "Use classic Winamp .wsz skins. Press Cmd+Shift+M or click the skin logo to return. Drop a skin on either window to add it.",
+                    "Use a Winamp or Windows Media Player skin. Press Cmd+Shift+M to return. Drop a skin on either window to add it.",
                 ),
             )
             .to_owned(),
         ),
         RowText::new(
-            gettext(locale, "Skin"),
-            gettext(
-                locale,
-                // Translators: {folder} is the path of the skins folder.
-                "Installed skins are in {folder}. Find more at the Winamp Skin Museum.",
-            )
-            .replace("{folder}", &skins_folder.display().to_string()),
+            winamp_title.clone(),
+            format!(
+                "{} {}",
+                gettext(
+                    locale,
+                    "Classic .wsz skins. Find more at the Winamp Skin Museum.",
+                ),
+                names_of(SkinKind::Winamp)
+            ),
+        ),
+        RowText::new(
+            player_title.clone(),
+            format!(
+                "{} {}",
+                gettext(
+                    locale,
+                    "Windows Media Player .wmz skins. Find more in the Internet Archive's collection.",
+                ),
+                names_of(SkinKind::WindowsMediaPlayer)
+            ),
+        ),
+        RowText::new(
+            random_skin.clone(),
+            gettext(locale, "Pick another skin each time the mini player opens."),
         ),
         RowText::new(
             gettext(locale, "Size"),
@@ -2172,7 +1817,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         RowText::new(
             always_on_top.clone(),
             if app.window_level_supported {
-                gettext(locale, "Keep the Winamp window above everything else.")
+                gettext(locale, "Keep the mini player above everything else.")
             } else {
                 crate::window::on_top_unavailable(locale)
             },
@@ -2186,106 +1831,178 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         )
         .when(app.taskbar_setting_visible()),
         RowText::new(
-            gettext(locale, "Installed skins"),
-            app.winamp
-                .choices
-                .iter()
-                .map(|choice| choice.name.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
+            gettext(locale, "Skins folder"),
+            gettext(
+                locale,
+                "Winamp and Windows Media Player skins are both kept here.",
+            ),
         ),
     ];
-    if section_matches(&needle, &skins, &skins_rows) {
+    if section_matches(&needle, &mini_player, &mini_rows) {
         any_visible = true;
-        section(ui, &palette, &skins, |ui| {
-            filtered_row(ui, &palette, &needle, &skins, &skins_rows[0], |ui| {
+        section(ui, &palette, &mini_player, |ui| {
+            filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[0], |ui| {
                 if theme::pill_button(ui, &palette, &gettext(locale, "Switch to it"), true)
                     .clicked()
                 {
                     app.actions.push(Action::ToggleWinampWindow);
                 }
             });
-            filtered_row(ui, &palette, &needle, &skins, &skins_rows[1], |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[7], |ui| {
+                if theme::soft_button(ui, &palette, Some(Icon::ExternalLink), &open_folder, false)
+                    .clicked()
+                {
+                    app.actions.push(Action::OpenSkinsFolder);
+                }
+            });
+            let choices = app.winamp.choices.clone();
+            let generation = app.winamp.choices_generation();
+            let listed = app.winamp.choices_known();
+            app.winamp.previews.begin(
+                ui.ctx(),
+                &app.dirs.skin_preview_dir(),
+                &choices,
+                generation,
+                listed,
+            );
+            let showing = app
+                .settings
+                .skin
+                .as_deref()
+                .and_then(|name| choices.iter().position(|choice| choice.name == name));
+            if mini_rows[1].matches(&needle, &mini_player) {
+                skin_part(ui, &palette, &winamp_title, |ui| {
+                    skin_note(
+                        ui,
+                        &palette,
+                        &gettext(
+                            locale,
+                            "Classic .wsz skins. Find more at the Winamp Skin Museum.",
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::soft_button(
+                            ui,
+                            &palette,
+                            Some(Icon::Globe),
+                            &gettext(locale, "Skin Museum"),
+                            false,
+                        )
+                        .clicked()
+                        {
+                            app.actions
+                                .push(Action::OpenUrl("https://skins.webamp.org/".into()));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let kept: Vec<usize> = (0..choices.len())
+                        .filter(|index| choices[*index].kind == SkinKind::Winamp)
+                        .collect();
+                    let mut cards = vec![Card {
+                        key: BUILT_IN,
+                        label: "Spotifast",
+                    }];
+                    cards.extend(kept.iter().map(|index| Card {
+                        key: &choices[*index].name,
+                        label: choices[*index].label(),
+                    }));
+                    // With a Windows Media Player skin on, nothing here is.
+                    let current = match showing {
+                        None => Some(0),
+                        Some(index) => kept.iter().position(|kept| *kept == index).map(|at| at + 1),
+                    };
+                    let picked =
+                        skin_cards::grid(ui, &palette, &mut app.winamp.previews, &cards, current);
+                    if let Some(picked) = picked {
+                        app.actions.push(Action::SetSkin(
+                            picked
+                                .checked_sub(1)
+                                .map(|at| choices[kept[at]].name.clone()),
+                        ));
+                    }
+                });
+            }
+            if mini_rows[2].matches(&needle, &mini_player) {
+                skin_part(ui, &palette, &player_title, |ui| {
+                    skin_note(
+                        ui,
+                        &palette,
+                        &gettext(
+                            locale,
+                            "Windows Media Player .wmz skins. Find more in the Internet Archive's collection.",
+                        ),
+                    );
+                    ui.add_space(6.0);
                     if theme::soft_button(
                         ui,
                         &palette,
                         Some(Icon::Globe),
-                        &gettext(locale, "Skin Museum"),
+                        &gettext(locale, "Windows Media Player Skins Collection"),
                         false,
                     )
                     .clicked()
                     {
-                        app.actions
-                            .push(Action::OpenUrl("https://skins.webamp.org/".into()));
+                        app.actions.push(Action::OpenUrl(
+                            "https://archive.org/details/windowsmediaplayerskinscollection".into(),
+                        ));
                     }
-                    if theme::soft_button(
-                        ui,
-                        &palette,
-                        Some(Icon::ExternalLink),
-                        &open_folder,
-                        false,
-                    )
-                    .clicked()
+                    let kept: Vec<usize> = (0..choices.len())
+                        .filter(|index| choices[*index].kind == SkinKind::WindowsMediaPlayer)
+                        .collect();
+                    ui.add_space(6.0);
+                    // What comes with the app is not an installed skin.
+                    if kept
+                        .iter()
+                        .all(|index| crate::skin::SHIPPED.contains(&choices[*index].name.as_str()))
                     {
-                        app.actions.push(Action::OpenSkinsFolder);
+                        skin_note(
+                            ui,
+                            &palette,
+                            &gettext(
+                                locale,
+                                "Installed skins are in {folder}. None of this kind yet.",
+                            )
+                            .replace("{folder}", &skins_folder.display().to_string()),
+                        );
+                    }
+                    if !kept.is_empty() {
+                        let cards: Vec<Card> = kept
+                            .iter()
+                            .map(|index| Card {
+                                key: &choices[*index].name,
+                                label: choices[*index].label(),
+                            })
+                            .collect();
+                        let current =
+                            showing.and_then(|index| kept.iter().position(|kept| *kept == index));
+                        let picked = skin_cards::grid(
+                            ui,
+                            &palette,
+                            &mut app.winamp.previews,
+                            &cards,
+                            current,
+                        );
+                        if let Some(picked) = picked {
+                            app.actions
+                                .push(Action::SetSkin(Some(choices[kept[picked]].name.clone())));
+                        }
                     }
                 });
-            });
-            let choices = app.winamp.choices.clone();
-            if skins_rows[1].matches(&needle, &skins) || skins_rows[5].matches(&needle, &skins) {
-                // Random comes first; it picks among the others each time
-                // the mini player opens.
-                const RANDOM: usize = usize::MAX;
-                let random = gettext(locale, "Random");
-                let mut options: Vec<(usize, &str)> = vec![(RANDOM, &random), (0, "Spotifast")];
-                options.extend(
-                    choices
-                        .iter()
-                        .enumerate()
-                        .map(|(index, choice)| (index + 1, choice.label())),
-                );
-                let showing = app
-                    .settings
-                    .skin
-                    .as_deref()
-                    .and_then(|name| choices.iter().position(|choice| choice.name == name))
-                    .map_or(0, |index| index + 1);
-                let current = if app.settings.random_skin {
-                    RANDOM
-                } else {
-                    showing
-                };
-                if let Some(picked) = widgets::chips(ui, &palette, &options, current)
-                    && picked != current
-                {
-                    if picked == RANDOM {
-                        app.actions.push(Action::SetRandomSkin(true));
-                    } else {
-                        let name = picked
-                            .checked_sub(1)
-                            .map(|index| choices[index].name.clone());
-                        app.actions.push(Action::SetSkin(name));
-                    }
-                }
-                if app.settings.random_skin {
-                    let label = options
-                        .iter()
-                        .find(|(value, _)| *value == showing)
-                        .map_or("Spotifast", |(_, label)| label);
-                    theme::subtle(
-                        ui,
-                        &palette,
-                        &gettext(locale, "Now showing {skin}. Another one is picked each time the mini player opens.")
-                            .replace("{skin}", label),
-                    );
-                }
-                ui.add_space(4.0);
             }
-            filtered_row(ui, &palette, &needle, &skins, &skins_rows[2], |ui| {
-                let scale =
-                    crate::winamp::WinampState::scale(&app.settings, ui.ctx().pixels_per_point());
+            app.winamp.previews.finish();
+            filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[3], |ui| {
+                let mut random = app.settings.random_skin;
+                if widgets::switch(ui, &palette, &random_skin, &mut random).changed() {
+                    app.actions.push(Action::SetRandomSkin(random));
+                }
+            });
+            filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[4], |ui| {
+                let scale = crate::winamp::WinampState::scale(
+                    &app.settings,
+                    ui.ctx().pixels_per_point(),
+                    &app.winamp.skin,
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for candidate in 1..=crate::winamp::MAX_SCALE {
@@ -2299,7 +2016,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
-            filtered_row(ui, &palette, &needle, &skins, &skins_rows[3], |ui| {
+            filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[5], |ui| {
                 ui.add_enabled_ui(app.window_level_supported, |ui| {
                     let mut on_top = app.settings.winamp_on_top && app.window_level_supported;
                     if widgets::switch(ui, &palette, &always_on_top, &mut on_top).changed() {
@@ -2308,7 +2025,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 });
             });
             if app.taskbar_setting_visible() {
-                filtered_row(ui, &palette, &needle, &skins, &skins_rows[4], |ui| {
+                filtered_row(ui, &palette, &needle, &mini_player, &mini_rows[6], |ui| {
                     let mut visible = app.settings.winamp_show_taskbar;
                     let response = widgets::switch(ui, &palette, &show_in_taskbar, &mut visible);
                     if response.changed() {
@@ -2420,9 +2137,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .join(" "),
         ),
     ];
-    if section_matches(&needle, "MilkDrop", &milkdrop_rows) {
+    if visualizers && section_matches(&needle, "MilkDrop", &milkdrop_rows) {
         any_visible = true;
-        librespot_section(ui, &palette, "MilkDrop", soloist_notice.as_deref(), |ui| {
+        section(ui, &palette, "MilkDrop", |ui| {
             filtered_row(ui, &palette, &needle, "MilkDrop", &milkdrop_rows[0], |ui| {
                 let mut open = app.settings.milkdrop_open;
                 if widgets::switch(ui, &palette, &milkdrop_window, &mut open).changed() {
@@ -2553,9 +2270,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .join(" "),
         ),
     ];
-    if section_matches(&needle, &equalizer, &equalizer_rows) {
+    if audio_processing && section_matches(&needle, &equalizer, &equalizer_rows) {
         any_visible = true;
-        librespot_section(ui, &palette, &equalizer, soloist_notice.as_deref(), |ui| {
+        section(ui, &palette, &equalizer, |ui| {
             filtered_row(
                 ui,
                 &palette,
@@ -2593,7 +2310,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .unwrap_or(usize::MAX);
             let eq_extra_visible = equalizer_rows[1].matches(&needle, &equalizer);
             if eq_extra_visible {
-                if let Some(picked) = widgets::chips(ui, &palette, &names, current) {
+                if let Some(picked) = widgets::wrapped_chips(ui, &palette, &names, current) {
                     app.actions.push(match picked.checked_sub(built_in) {
                         Some(user) => Action::ApplyUserEqPreset(user_presets[user].name.clone()),
                         None => Action::ApplyEqPreset(picked),
@@ -2634,7 +2351,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     let storage = gettext(locale, "Storage");
-    let storage_rows = [
+    let mut storage_rows = [
         RowText::new(
             gettext(locale, "Artwork cache"),
             // Translators: {folder} is the path of a cache folder.
@@ -2648,7 +2365,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 "{folder}",
                 &app.dirs.audio_cache_dir().display().to_string(),
             ),
-        ),
+        )
+        .when(built_in),
         RowText::new(
             gettext(locale, "Play history"),
             gettext(
@@ -2668,6 +2386,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ];
     if section_matches(&needle, &storage, &storage_rows) {
         any_visible = true;
+        app.storage_usage.update(&app.dirs, ui.ctx());
+        for (row, size) in storage_rows.iter_mut().zip(app.storage_usage.sizes) {
+            let size = match size {
+                crate::storage::Size::Checking => gettext(locale, "Checking…").into_owned(),
+                crate::storage::Size::Bytes(bytes) => crate::storage::format_bytes(bytes),
+                crate::storage::Size::Unavailable => gettext(locale, "Unavailable").into_owned(),
+            };
+            row.title = format!("{} · {size}", row.title).into();
+        }
         section(ui, &palette, &storage, |ui| {
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[0], |ui| {
                 if theme::soft_button(
@@ -2682,7 +2409,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::ClearArtCache);
                 }
             });
-            filtered_row(ui, &palette, &needle, &storage, &storage_rows[1], |_| {});
+            filtered_row(ui, &palette, &needle, &storage, &storage_rows[1], |ui| {
+                let label = if app.clearing_audio_cache {
+                    gettext(locale, "Clearing…")
+                } else {
+                    gettext(locale, "Clear audio")
+                };
+                if ui
+                    .add_enabled_ui(!app.clearing_audio_cache, |ui| {
+                        theme::soft_button(ui, &palette, Some(Icon::Trash), &label, false)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    app.actions.push(Action::ClearAudioCache);
+                }
+            });
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[2], |ui| {
                 if theme::soft_button(
                     ui,
@@ -2697,6 +2439,55 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             filtered_row(ui, &palette, &needle, &storage, &storage_rows[3], |_| {});
+        });
+    }
+
+    let updates = gettext(locale, "Updates");
+    let update_checks = gettext(locale, "Automatic update checks");
+    let update_automatically_label = gettext(locale, "Update automatically");
+    let update_rows = [
+        RowText::new(
+            update_checks.clone(),
+            gettext(
+                locale,
+                "Checks GitHub once a day. No personal data is sent.",
+            ),
+        ),
+        RowText::new(
+            update_automatically_label.clone(),
+            gettext(
+                locale,
+                "Downloads new releases in the background and installs them the next time Spotifast starts.",
+            ),
+        ),
+    ];
+    if section_matches(&needle, &updates, &update_rows) {
+        any_visible = true;
+        section(ui, &palette, &updates, |ui| {
+            filtered_row(ui, &palette, &needle, &updates, &update_rows[0], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &update_checks,
+                    &mut app.settings.check_for_updates,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
+            filtered_row(ui, &palette, &needle, &updates, &update_rows[1], |ui| {
+                if widgets::switch(
+                    ui,
+                    &palette,
+                    &update_automatically_label,
+                    &mut app.settings.update_automatically,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+            });
         });
     }
 
