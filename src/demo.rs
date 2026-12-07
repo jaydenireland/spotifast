@@ -1317,6 +1317,21 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     "soloist-bad-build" => Status::Failed(Failure::BadBuild),
                     _ => Status::Off,
                 };
+                if surface == "soloist-playing"
+                    && let Some(now) = app.now_playing()
+                {
+                    app.soloist_streams.push(crate::soloist::quality::Stream {
+                        uri: now.uri,
+                        codec: "flac".into(),
+                        bitrate: 1_400_000,
+                        average_bitrate: 1_655_066,
+                        sample_rate: 44_100,
+                        sample_format: "32-bit-float-pcm".into(),
+                        output: "32-bit-float-pcm, 44100 Hz".into(),
+                        normalization: "album".into(),
+                        gain_db: Some(-4.7),
+                    });
+                }
             }
             "prerelease-light-artwork" => {
                 for page in app.album_pages.values_mut() {
@@ -9471,8 +9486,14 @@ mod tests {
                 !enabled,
                 "{text:?}"
             );
+            let text = settings_text(&ctx, &mut app, "Normalize volume");
+            assert_eq!(
+                text.iter()
+                    .any(|label| label == "Keep loud and quiet tracks at a similar level."),
+                !enabled,
+                "{text:?}"
+            );
             for title in [
-                "Normalize volume",
                 "Autoplay",
                 "Gapless playback",
                 "Local files",
@@ -9547,7 +9568,14 @@ mod tests {
                 "{title}: {text:?}"
             );
         }
-        for title in ["Normalize volume", "Local files", "Audio cache"] {
+        let text = settings_text(&ctx, &mut app, "Normalize volume");
+        assert!(
+            !text
+                .iter()
+                .any(|label| label == "Keep loud and quiet tracks at a similar level."),
+            "{text:?}"
+        );
+        for title in ["Local files", "Audio cache"] {
             let text = settings_text(&ctx, &mut app, title);
             assert_eq!(
                 text.iter().filter(|label| *label == title).count(),
